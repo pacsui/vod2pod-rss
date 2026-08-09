@@ -1,0 +1,158 @@
+name: feature image
+on:
+  workflow_run:
+    workflows: ["tests"]
+    branches: [main]
+    types:
+      - completed
+  workflow_dispatch:
+
+concurrency: ${{ github.head_ref || github.ref_name }}
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  setup_image_name:
+    runs-on: ubuntu-latest
+    outputs:
+      image_name: ${{ steps.image.outputs.image_name }}
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: resolve image name and version
+        id: image
+        run: |
+          echo "image_name=ghcr.io/${GITHUB_REPOSITORY,,}/vod2pod-rss" >> "$GITHUB_OUTPUT"
+      - name: get version
+        id: version
+        run: |
+          VERSION=$(grep -oP '^version = "\K[0-9]+\.[0-9]+\.[0-9]+' Cargo.toml)
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+  push_to_ghcr_amd64:
+    needs: setup_image_name
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@v6
+      - name: remove dev deps and version (for cache purposes)
+        run: |
+          sh .github/workflows/remove_dev_deps_and_version.sh feature
+        shell: bash
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: ./
+          file: ./Dockerfile
+          push: true
+          tags: ${{ needs.setup_image_name.outputs.image_name }}:${{ needs.setup_image_name.outputs.version }}-amd64-feature
+          platforms: linux/amd64
+          cache-from: type=gha,scope=feature-amd64
+          cache-to: type=gha,mode=max,scope=feature-amd64
+          build-args: |
+            BUILDKIT_INLINE_CACHE=1
+
+  push_to_ghcr_arm64:
+    needs: setup_image_name
+    runs-on: ubuntu-latest
+    steps:
+      - name: checkout repo
+        uses: actions/checkout@v6
+      - name: remove dev deps and version (for cache purposes)
+        run: |
+          sh .github/workflows/remove_dev_deps_and_version.sh feature
+        shell: bash
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: ./
+          file: ./Dockerfile
+          push: true
+          tags: ${{ needs.setup_image_name.outputs.image_name }}:${{ needs.setup_image_name.outputs.version }}-arm64-feature
+          platforms: linux/arm64
+          cache-from: type=gha,scope=feature-arm64
+          cache-to: type=gha,mode=max,scope=feature-arm64
+          build-args: |
+            BUILDKIT_INLINE_CACHE=1
+
+  push_to_ghcr_arm_v7:
+    needs: setup_image_name
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set Swap Space
+        uses: pierotofy/set-swap-space@v1.0
+        with:
+          swap-size-gb: 10
+      - name: checkout repo
+        uses: actions/checkout@v6
+      - name: remove dev deps and version (for cache purposes)
+        run: |
+          sh .github/workflows/remove_dev_deps_and_version.sh feature
+        shell: bash
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        uses: docker/build-push-action@v7
+        with:
+          context: ./
+          file: ./Dockerfile
+          push: true
+          tags: ${{ needs.setup_image_name.outputs.image_name }}:${{ needs.setup_image_name.outputs.version }}-armv7-feature
+          platforms: linux/arm/v7
+          cache-from: type=gha,scope=feature-armv7
+          cache-to: type=gha,mode=max,scope=feature-armv7
+          build-args: |
+            BUILDKIT_INLINE_CACHE=1
+
+  merge_tags:
+    needs: [setup_image_name, push_to_ghcr_arm64, push_to_ghcr_arm_v7, push_to_ghcr_amd64]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: merge into feature tag
+        run: |
+          docker buildx imagetools create \
+            -t ${{ needs.setup_image_name.outputs.image_name }}:feature \
+            ${{ needs.setup_image_name.outputs.image_name }}:${{ needs.setup_image_name.outputs.version }}-armv7-feature \
+            ${{ needs.setup_image_name.outputs.image_name }}:${{ needs.setup_image_name.outputs.version }}-arm64-feature \
+            ${{ needs.setup_image_name.outputs.image_name }}:${{ needs.setup_image_name.outputs.version }}-amd64-feature
+      - name: merge into versioned feature tag
+        run: |
+          docker buildx imagetools create \
+            -t ${{ needs.setup_image_name.outputs.image_name }}:${{ needs.setup_image_name.outputs.version }}-feature \
+            ${{ needs.setup_image_name.outputs.image_name }}:${{ needs.setup_image_name.outputs.version }}-armv7-feature \
+            ${{ needs.setup_image_name.outputs.image_name }}:${{ needs.setup_image_name.outputs.version }}-arm64-feature \
+            ${{ needs.setup_image_name.outputs.image_name }}:${{ needs.setup_image_name.outputs.version }}-amd64-feature
