@@ -77,7 +77,7 @@ impl Conf for EnvConf {
                     }
                 }),
             ConfName::TranscodingEnabled => {
-                Ok(std::env::var("TRANSCODE").unwrap_or_else(|_| "False".to_string()))
+                Ok(std::env::var("TRANSCODE").unwrap_or_else(|_| "True".to_string()))
             }
             ConfName::SubfolderPath => {
                 let mut folder = std::env::var("SUBFOLDER").unwrap_or("".to_string());
@@ -184,5 +184,17 @@ impl From<String> for AudioCodec {
 impl Default for AudioCodec {
     fn default() -> Self {
         Self::MP3
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_transcoding_enabled_is_true() {
+        temp_env::with_var_unset("TRANSCODE", || {
+            assert_eq!(conf().get(ConfName::TranscodingEnabled).unwrap(), "True");
+        });
     }
 }

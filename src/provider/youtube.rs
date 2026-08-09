@@ -7,7 +7,12 @@ use google_youtube3::{
     api::{self, PlaylistItem},
     hyper, hyper_rustls, YouTube,
 };
-use std::{collections::HashMap, str::FromStr, time::Duration};
+use std::{
+    collections::HashMap,
+    hash::{Hash, Hasher},
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use async_trait::async_trait;
 use eyre::eyre;
@@ -465,6 +470,19 @@ fn get_youtube_hub() -> YouTube<hyper_rustls::HttpsConnector<hyper::client::Http
     YouTube::new(client, auth)
 }
 
+fn youtube_mp3_path_for_url(url: &Url) -> PathBuf {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    url.to_string().hash(&mut hasher);
+    let cache_dir = std::env::temp_dir().join("vod2pod-rss").join("youtube");
+    let _ = std::fs::create_dir_all(&cache_dir);
+    cache_dir.join(format!("{:016x}.mp3", hasher.finish()))
+}
+
+fn local_file_url_from_path(path: &Path) -> eyre::Result<Url> {
+    Url::from_file_path(path)
+        .map_err(|_| eyre::eyre!("failed to construct file:// URL for {}", path.display()))
+}
+
 #[io_cached(
     map_error = r##"|e| eyre::Error::new(e)"##,
     ty = "AsyncRedisCache<Url, Url>",
@@ -478,14 +496,24 @@ fn get_youtube_hub() -> YouTube<hyper_rustls::HttpsConnector<hyper::client::Http
 } "##
 )]
 async fn get_youtube_stream_url(url: &Url) -> eyre::Result<Url> {
-    debug!("getting stream_url for yt video: {}", url);
+    debug!("downloading mp3 for yt video: {}", url);
+    let download_path = youtube_mp3_path_for_url(url);
+    if download_path.exists() && download_path.metadata()?.len() > 0 {
+        return local_file_url_from_path(&download_path);
+    }
+
     let extra_args: Vec<String> =
         serde_json::from_str(conf().get(ConfName::YoutubeYtDlpExtraArgs)?.as_str()).map_err(|_| eyre!(r#"failed to parse YOUTUBE_YT_DLP_GET_URL_EXTRA_ARGS allowed syntax is ["arg1#", "arg2", "arg3", ...]"#))?;
     let mut command = tokio::process::Command::new("yt-dlp");
     command
-        .arg("-f")
-        .arg("bestaudio")
-        .arg("--get-url")
+        .arg("--extract-audio")
+        .arg("--audio-format")
+        .arg("mp3")
+        .arg("--audio-quality")
+        .arg("0")
+        .arg("--force-overwrites")
+        .arg("--output")
+        .arg(download_path.as_os_str())
         .arg(url.as_str());
 
     for arg in extra_args {
@@ -495,20 +523,37 @@ async fn get_youtube_stream_url(url: &Url) -> eyre::Result<Url> {
     let output = command.output().await;
 
     match output {
-        Ok(x) => {
-            let raw_url = std::str::from_utf8(&x.stdout).unwrap_or_default();
-            match Url::from_str(raw_url) {
-                Ok(url) => Ok(url),
-                Err(e) => {
-                    warn!(
-                        "error while parsing stream url using yt-dlp:\nerror: {}\nyt-dlp stdout: {}\nyt-dlp stderr: {}",
-                        e.to_string(),
-                        raw_url,
-                        std::str::from_utf8(&x.stderr).unwrap_or_default()
-                    );
-                    Err(eyre::eyre!(e))
-                }
+        Ok(x) if x.status.success() => {
+            if !download_path.exists() {
+                let stderr = std::str::from_utf8(&x.stderr).unwrap_or_default();
+                let stdout = std::str::from_utf8(&x.stdout).unwrap_or_default();
+                warn!(
+                    "yt-dlp did not produce a local mp3 for {}\nyt-dlp stdout: {}\nyt-dlp stderr: {}",
+                    url,
+                    stdout,
+                    stderr
+                );
+                return Err(eyre::eyre!(
+                    "yt-dlp did not produce a local mp3 for {}",
+                    url
+                ));
             }
+
+            local_file_url_from_path(&download_path)
+        }
+        Ok(x) => {
+            let stderr = std::str::from_utf8(&x.stderr).unwrap_or_default();
+            let stdout = std::str::from_utf8(&x.stdout).unwrap_or_default();
+            warn!(
+                "error while downloading mp3 using yt-dlp:\nstatus: {}\nyt-dlp stdout: {}\nyt-dlp stderr: {}",
+                x.status,
+                stdout,
+                stderr
+            );
+            Err(eyre::eyre!(
+                "yt-dlp failed to download video as mp3 for {}",
+                url
+            ))
         }
         Err(e) => Err(eyre::eyre!(e)),
     }
@@ -823,5 +868,14 @@ mod tests {
             assert!(item.title.is_some());
             assert!(item.description.is_some());
         }
+    }
+
+    #[test]
+    fn test_local_youtube_audio_url_uses_file_scheme() {
+        let url = local_file_url_from_path(std::path::Path::new("/tmp/vod2pod-rss/test.mp3"))
+            .unwrap();
+
+        assert_eq!(url.scheme(), "file");
+        assert_eq!(url.path(), "/tmp/vod2pod-rss/test.mp3");
     }
 }
