@@ -2,7 +2,7 @@ name: feature image
 on:
   workflow_run:
     workflows: ["tests"]
-    branches: [main]
+    branches: [feature/*]
     types:
       - completed
   workflow_dispatch:
